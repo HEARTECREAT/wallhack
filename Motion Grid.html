@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Motion Grid</title>
+<style>
+:root{--bg:#0b0d12;--fg:#e8ecf4;--ac:#37f0b0;--mut:#8a93a6}
+*{box-sizing:border-box}html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;overflow:hidden}
+#stage{position:fixed;inset:0;display:grid;place-items:center}
+canvas{max-width:100%;max-height:100%;display:block}
+video{display:none}
+#ui{position:fixed;left:12px;right:12px;top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;z-index:2}
+.p{background:#141824cc;backdrop-filter:blur(8px);border:1px solid #262c3d;border-radius:12px;padding:8px 12px;display:flex;gap:8px;align-items:center}
+button,select{background:#1c2233;color:var(--fg);border:1px solid #2c3550;border-radius:8px;padding:6px 10px;font:inherit;cursor:pointer}
+button.on{background:var(--ac);color:#04281d;border-color:var(--ac)}
+input[type=range]{accent-color:var(--ac);width:110px}
+label{color:var(--mut);display:flex;gap:6px;align-items:center}
+#start{position:fixed;inset:0;display:grid;place-items:center;z-index:5;background:var(--bg);text-align:center;padding:24px}
+#start h1{margin:0 0 8px;font-size:32px}#start p{color:var(--mut);max-width:420px;margin:0 auto 20px}
+#start button{font-size:18px;padding:12px 28px;background:var(--ac);color:#04281d;border:0;font-weight:700}
+#err{color:#ff8a8a;margin-top:14px}
+#fps{margin-left:auto;color:var(--mut)}
+</style></head><body>
+<div id="start"><div><h1>Motion Grid</h1><p>Камера в квадратиках: всё, что двигается — рука, снег, кот — загорается. Видео не уходит с твоего устройства.</p><button id="go">Включить камеру</button><div id="err"></div></div></div>
+<div id="stage"><canvas id="c"></canvas></div>
+<video id="v" playsinline muted></video>
+<div id="ui">
+ <div class="p"><button data-m="boxes" class="on">Квадраты</button><button data-m="trail">След</button><button data-m="esp">Рамки</button><button data-m="edge">Контур</button><button data-m="raw">Камера</button></div>
+ <div class="p"><label>Размер <input id="cell" type="range" min="6" max="40" value="16"></label>
+ <label>Чувствит. <input id="sens" type="range" min="4" max="80" value="24"></label></div>
+ <div class="p"><label>Цвет <select id="col"><option value="rainbow">Радуга</option><option value="green">Зелёный</option><option value="white">Белый</option><option value="fire">Огонь</option></select></label>
+ <button id="flip">Зеркало</button></div>
+ <span id="fps" class="p">—</span>
+</div>
+<script>
+const v=document.getElementById('v'),c=document.getElementById('c'),x=c.getContext('2d');
+const W=320,H=240; // анализ в малом разрешении = быстро
+const an=document.createElement('canvas');an.width=W;an.height=H;const ax=an.getContext('2d',{willReadFrequently:true});
+let mode='boxes',mirror=true,prev=null,heat=null,t0=performance.now(),fr=0;
+const $=id=>document.getElementById(id);
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{mode=b.dataset.m;document.querySelectorAll('[data-m]').forEach(o=>o.classList.toggle('on',o===b))});
+$('flip').onclick=()=>{mirror=!mirror;$('flip').classList.toggle('on',mirror)};$('flip').classList.add('on');
+$('go').onclick=async()=>{
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{width:640,height:480,facingMode:'user'},audio:false});
+    v.srcObject=s;await v.play();$('start').remove();loop();
+  }catch(e){$('err').textContent='Нет доступа к камере: '+e.message+(location.protocol==='file:'?' (открой сайт через https или localhost)':'')}
+};
+function color(k,a,i,j){
+  const m=$('col').value;
+  if(m==='green')return `rgba(55,240,176,${a})`;
+  if(m==='white')return `rgba(255,255,255,${a})`;
+  if(m==='fire')return `hsla(${Math.round(55-a*55)},100%,${40+a*20}%,${a})`;
+  return `hsla(${(i*7+j*5+performance.now()/20)%360},90%,60%,${a})`;
+}
+function loop(){
+  requestAnimationFrame(loop);
+  if(v.readyState<2)return;
+  const vw=v.videoWidth,vh=v.videoHeight;
+  const maxW=innerWidth,maxH=innerHeight,sc=Math.min(maxW/vw,maxH/vh);
+  c.width=Math.round(vw*sc);c.height=Math.round(vh*sc);
+  ax.save();if(mirror){ax.translate(W,0);ax.scale(-1,1)}ax.drawImage(v,0,0,W,H);ax.restore();
+  const d=ax.getImageData(0,0,W,H).data;
+  const cell=+$('cell').value,sens=+$('sens').value;
+  const cs=cell*(W/c.width); // размер клетки в px анализа
+  const cols=Math.ceil(c.width/cell),rows=Math.ceil(c.height/cell);
+  if(!heat||heat.length!==cols*rows)heat=new Float32Array(cols*rows);
+  const mv=new Float32Array(cols*rows);
+  if(prev&&prev.length===d.length){
+    for(let j=0;j<rows;j++)for(let i=0;i<cols;i++){
+      let sum=0,n=0;
+      const x0=Math.floor(i*cs),x1=Math.min(W,Math.floor((i+1)*cs)),y0=Math.floor(j*cs),y1=Math.min(H,Math.floor((j+1)*cs));
+      for(let yy=y0;yy<y1;yy+=2)for(let xx=x0;xx<x1;xx+=2){
+        const p=(yy*W+xx)*4;
+        sum+=Math.abs(d[p]-prev[p])+Math.abs(d[p+1]-prev[p+1])+Math.abs(d[p+2]-prev[p+2]);n++;
+      }
+      mv[j*cols+i]=n?sum/n/3:0;
+    }
+  }
+  prev=new Uint8ClampedArray(d);
+  // фон
+  if(mode==='raw'||mode==='edge'||mode==='esp'){x.globalAlpha=mode==='edge'?.25:mode==='esp'?.85:1;x.save();if(mirror){x.translate(c.width,0);x.scale(-1,1)}x.drawImage(v,0,0,c.width,c.height);x.restore();x.globalAlpha=1}
+  else{x.fillStyle='#0b0d12';x.fillRect(0,0,c.width,c.height);
+    if(mode==='boxes'){x.globalAlpha=.18;x.save();if(mirror){x.translate(c.width,0);x.scale(-1,1)}x.drawImage(v,0,0,c.width,c.height);x.restore();x.globalAlpha=1}}
+  let active=0;
+  for(let j=0;j<rows;j++)for(let i=0;i<cols;i++){
+    const k=j*cols+i,m=mv[k];
+    const on=m>sens*.5?Math.min(1,(m-sens*.5)/sens):0;
+    heat[k]=mode==='trail'?Math.max(heat[k]*.93,on):Math.max(heat[k]*.6,on);
+    const a=heat[k];if(a<.05)continue;active++;if(mode==='esp')continue;
+    const px=i*cell,py=j*cell;
+    if(mode==='edge'){x.strokeStyle=color(0,a,i,j);x.lineWidth=2;x.strokeRect(px+1,py+1,cell-2,cell-2)}
+    else{x.fillStyle=color(0,a,i,j);const g=mode==='boxes'?2:1;x.fillRect(px+g,py+g,cell-g*2,cell-g*2)}
+  }
+  if(mode==='esp'){
+    const seen=new Uint8Array(cols*rows),boxes=[],on=k=>heat[k]>.25;
+    for(let k0=0;k0<cols*rows;k0++){
+      if(seen[k0]||!on(k0))continue;
+      let st=[k0],n=0,x0=cols,x1=0,y0=rows,y1=0;seen[k0]=1;
+      while(st.length){const k=st.pop(),i=k%cols,j=(k/cols)|0;n++;
+        if(i<x0)x0=i;if(i>x1)x1=i;if(j<y0)y0=j;if(j>y1)y1=j;
+        for(let dj=-2;dj<=2;dj++)for(let di=-2;di<=2;di++){const ii=i+di,jj=j+dj;
+          if(ii<0||jj<0||ii>=cols||jj>=rows)continue;const kk=jj*cols+ii;
+          if(!seen[kk]&&on(kk)){seen[kk]=1;st.push(kk)}}}
+      if(n>=3)boxes.push([x0,y0,x1,y1,n]);
+    }
+    x.lineWidth=2;x.font='bold 13px system-ui';
+    boxes.forEach(([x0,y0,x1,y1,n],q)=>{
+      const bx=x0*cell,by=y0*cell,bw=(x1-x0+1)*cell,bh=(y1-y0+1)*cell;
+      const col=$('col').value==='white'?'#fff':$('col').value==='fire'?'#ff8a2a':$('col').value==='green'?'#37f0b0':`hsl(${(q*70)%360},95%,60%)`;
+      x.strokeStyle=col;x.fillStyle=col+'';x.strokeRect(bx,by,bw,bh);
+      const L=18,m=4;x.lineWidth=4;x.beginPath();
+      x.moveTo(bx,by+L);x.lineTo(bx,by);x.lineTo(bx+L,by);
+      x.moveTo(bx+bw-L,by+bh);x.lineTo(bx+bw,by+bh);x.lineTo(bx+bw,by+bh-L);x.stroke();x.lineWidth=2;
+      const tag='ДВИЖЕНИЕ #'+(q+1);const tw=x.measureText(tag).width+10;
+      x.fillStyle='#000a';x.fillRect(bx,by-20,tw,20);x.fillStyle=col;x.fillText(tag,bx+5,by-6);
+    });
+    active=boxes.length;
+  }
+  fr++;const t=performance.now();if(t-t0>1000){$('fps').textContent=Math.round(fr*1000/(t-t0))+' fps · '+active+(mode==='esp'?' обьект.':' кл.');fr=0;t0=t}
+}
+</script></body></html>
